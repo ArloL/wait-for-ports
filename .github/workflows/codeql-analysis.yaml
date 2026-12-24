@@ -77,7 +77,7 @@ jobs:
       with:
         languages: ${{ matrix.language }}
     - name: Setup Maven wrapper
-      uses: ArloL/setup-maven-wrapper@1f108cfe18e9f9ac71ee18e4ac9fa2741fd021ce # v2612.0.107
+      uses: ArloL/setup-maven-wrapper@4a4db6877b9106aa59c7c6e7f1d96c5950c0485c # v2612.0.113
     # Autobuild also runs clean, whose plugin no other build caches. The prefix
     # list would come from Maven Central too once the cached one is a day old.
     - name: Build with Maven
