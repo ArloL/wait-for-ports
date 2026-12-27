@@ -20,6 +20,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 public class WaitForPorts {
@@ -28,6 +29,8 @@ public class WaitForPorts {
 	private static final String SUCCESS = "Success";
 	private static final Path CONFIG_FILE = Path.of(".wait-for-ports");
 	private static final String DEFAULT_URI = "http://localhost:8080";
+	private static final String TIMEOUT_OPTION = "--timeout";
+	private static final String USAGE = "Usage: wait-for-ports [--timeout SECONDS] [ENDPOINT...]";
 
 	public static void main(String[] args) {
 		if (args.length == 1 && "--version".equals(args[0])) {
@@ -35,10 +38,49 @@ public class WaitForPorts {
 			System.exit(0);
 		}
 		try {
-			waitForEndpoints(endpoints(args, CONFIG_FILE));
+			int exitCode = run(args, CONFIG_FILE);
+			if (exitCode != 0) {
+				System.exit(exitCode);
+			}
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			System.err.println("Interrupted while waiting for ports");
+		}
+	}
+
+	static int run(String[] args, Path configFile) throws InterruptedException {
+		String[] endpointArgs = args;
+		// Without the option: far enough away to never be reached.
+		long timeout = Long.MAX_VALUE / 2;
+		if (args.length > 0 && TIMEOUT_OPTION.equals(args[0])) {
+			int seconds = args.length > 1 ? parseSeconds(args[1]) : 0;
+			if (seconds <= 0) {
+				System.err.println(USAGE);
+				return 2;
+			}
+			timeout = TimeUnit.SECONDS.toNanos(seconds);
+			endpointArgs = Arrays.copyOfRange(args, 2, args.length);
+		}
+		long deadline = System.nanoTime() + timeout;
+		Collection<URI> endpoints = endpoints(endpointArgs, configFile);
+		waitForEndpoints(endpoints, deadline);
+		if (!endpoints.isEmpty()) {
+			System.err.println(
+					"Timed out waiting for: " + endpoints.stream()
+							.map(URI::toString)
+							.sorted()
+							.collect(Collectors.joining(", "))
+			);
+			return 1;
+		}
+		return 0;
+	}
+
+	private static int parseSeconds(String value) {
+		try {
+			return Integer.parseInt(value);
+		} catch (NumberFormatException e) {
+			return 0;
 		}
 	}
 
@@ -63,27 +105,43 @@ public class WaitForPorts {
 	}
 
 	// Probes every endpoint once per round until none are left, starting a
-	// round every TIMEOUT_MS milliseconds.
-	private static void waitForEndpoints(Collection<URI> endpoints)
-			throws InterruptedException {
-		while (!endpoints.isEmpty()) {
-			long startTimeMillis = System.currentTimeMillis();
-			probe(endpoints);
-			long sleepTime = startTimeMillis + TIMEOUT_MS
-					- System.currentTimeMillis();
-			if (!endpoints.isEmpty() && sleepTime > 0) {
-				Thread.sleep(sleepTime);
+	// round every TIMEOUT_MS milliseconds, or until the deadline, which is a
+	// System.nanoTime().
+	private static void waitForEndpoints(
+			Collection<URI> endpoints,
+			long deadline
+	) throws InterruptedException {
+		while (!endpoints.isEmpty() && !isOver(deadline)) {
+			long nextRound = System.nanoTime()
+					+ TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
+			probe(endpoints, deadline);
+			if (!endpoints.isEmpty()) {
+				long now = System.nanoTime();
+				TimeUnit.NANOSECONDS
+						.sleep(Math.min(nextRound - now, deadline - now));
 			}
 		}
 	}
 
-	static void probe(Collection<URI> endpoints) throws InterruptedException {
+	private static boolean isOver(long deadline) {
+		return deadline - System.nanoTime() <= 0;
+	}
+
+	// How long a single step may block. At least 1, as 0 means forever.
+	private static int blockingMillis(long deadline) {
+		long remaining = TimeUnit.NANOSECONDS
+				.toMillis(deadline - System.nanoTime());
+		return (int) Math.max(1, Math.min(TIMEOUT_MS, remaining));
+	}
+
+	static void probe(Collection<URI> endpoints, long deadline)
+			throws InterruptedException {
 		Iterator<URI> iterator = endpoints.iterator();
-		while (iterator.hasNext()) {
+		while (iterator.hasNext() && !isOver(deadline)) {
 			URI uri = iterator.next();
 			System.out.print("Testing " + uri + " : ");
 			try {
-				if (isReady(uri)) {
+				if (isReady(uri, deadline)) {
 					iterator.remove();
 				}
 			} catch (IOException e) {
@@ -94,44 +152,52 @@ public class WaitForPorts {
 
 	// True when the endpoint can be dropped: it answered as expected, or its
 	// scheme is not supported.
-	static boolean isReady(URI uri) throws IOException, InterruptedException {
+	static boolean isReady(URI uri, long deadline)
+			throws IOException, InterruptedException {
 		String scheme = uri.getScheme();
 		if ("tcp".equals(scheme) || "telnet".equals(scheme)) {
-			return isTcpReady(uri);
+			return isTcpReady(uri, deadline);
 		}
 		if ("http".equals(scheme) || "https".equals(scheme)) {
-			return isHttpReady(uri);
+			return isHttpReady(uri, deadline);
 		}
 		System.out.println(scheme + " not supported");
 		return true;
 	}
 
-	static boolean isTcpReady(URI uri) throws IOException {
+	static boolean isTcpReady(URI uri, long deadline) throws IOException {
 		try (Socket socket = new Socket()) {
 			socket.connect(
 					new InetSocketAddress(uri.getHost(), uri.getPort()),
-					TIMEOUT_MS
+					blockingMillis(deadline)
 			);
-			socket.setSoTimeout(TIMEOUT_MS);
-			if (socket.getInputStream().read() == -1) {
+			socket.setSoTimeout(blockingMillis(deadline));
+			if (isClosedByServer(socket)) {
 				System.out.println("Disconnected");
 				return false;
 			}
-		} catch (SocketTimeoutException e) {
-			// A server that accepts but stays silent is up.
 		}
 		System.out.println(SUCCESS);
 		return true;
 	}
 
-	static boolean isHttpReady(URI uri)
+	private static boolean isClosedByServer(Socket socket) throws IOException {
+		try {
+			return socket.getInputStream().read() == -1;
+		} catch (SocketTimeoutException e) {
+			// A server that accepts but stays silent is up.
+			return false;
+		}
+	}
+
+	static boolean isHttpReady(URI uri, long deadline)
 			throws IOException, InterruptedException {
 		// HTTP 1.1 since the fallback to 1.1 times out with yarn server
 		// ¯\_(ツ)_/¯
 		HttpRequest request = HttpRequest.newBuilder()
 				.version(HttpClient.Version.HTTP_1_1)
 				.uri(uri)
-				.timeout(Duration.ofMillis(TIMEOUT_MS))
+				.timeout(Duration.ofMillis(blockingMillis(deadline)))
 				.build();
 		int actual = HttpClient.newBuilder()
 				.build()

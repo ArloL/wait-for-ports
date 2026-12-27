@@ -35,6 +35,7 @@ import com.sun.net.httpserver.HttpServer;
 public class WaitForPortsTests {
 
 	private static final String[] NO_ARGS = {};
+	private static final Path NO_CONFIG = Path.of("missing");
 
 	@TempDir
 	Path tempDir;
@@ -79,6 +80,10 @@ public class WaitForPortsTests {
 		);
 	}
 
+	private static long inTenSeconds() {
+		return System.nanoTime() + Duration.ofSeconds(10).toNanos();
+	}
+
 	private static int closedPort() throws IOException {
 		try (ServerSocket serverSocket = new ServerSocket(0)) {
 			return serverSocket.getLocalPort();
@@ -115,7 +120,10 @@ public class WaitForPortsTests {
 
 	@Test
 	void unsupportedSchemeCountsAsReadySoItIsNotRetried() throws Exception {
-		assertTrue(WaitForPorts.isReady(URI.create("ftp://localhost")));
+		assertTrue(
+				WaitForPorts
+						.isReady(URI.create("ftp://localhost"), inTenSeconds())
+		);
 		assertEquals("ftp not supported" + System.lineSeparator(), output());
 	}
 
@@ -161,8 +169,10 @@ public class WaitForPortsTests {
 			server.start();
 
 			assertFalse(
-					WaitForPorts
-							.isTcpReady(URI.create("tcp://localhost:" + port))
+					WaitForPorts.isTcpReady(
+							URI.create("tcp://localhost:" + port),
+							inTenSeconds()
+					)
 			);
 			assertEquals("Disconnected" + System.lineSeparator(), output());
 		}
@@ -231,8 +241,10 @@ public class WaitForPortsTests {
 			int port = server.getAddress().getPort();
 
 			assertFalse(
-					WaitForPorts
-							.isHttpReady(URI.create("http://localhost:" + port))
+					WaitForPorts.isHttpReady(
+							URI.create("http://localhost:" + port),
+							inTenSeconds()
+					)
 			);
 			assertEquals(
 					"Status code is 503" + System.lineSeparator(),
@@ -270,7 +282,7 @@ public class WaitForPortsTests {
 		URI uri = URI.create("tcp://localhost:" + closedPort());
 		Collection<URI> endpoints = new HashSet<>(List.of(uri));
 
-		WaitForPorts.probe(endpoints);
+		WaitForPorts.probe(endpoints, inTenSeconds());
 
 		assertEquals(Set.of(uri), endpoints);
 		String prefix = "Testing " + uri + " : ";
@@ -376,6 +388,96 @@ public class WaitForPortsTests {
 				"Interrupted while waiting for ports" + System.lineSeparator(),
 				errorOutput()
 		);
+	}
+
+	@Test
+	void timeoutListsTheEndpointsItWasStillWaitingFor() throws Exception {
+		String first = "tcp://localhost:" + closedPort();
+		String second = "http://localhost:" + closedPort();
+
+		long start = System.nanoTime();
+		int exitCode = WaitForPorts.run(
+				new String[] { "--timeout", "1", first, second },
+				NO_CONFIG
+		);
+		Duration elapsed = Duration.ofNanos(System.nanoTime() - start);
+
+		assertEquals(1, exitCode);
+		assertEquals(
+				"Timed out waiting for: " + second + ", " + first
+						+ System.lineSeparator(),
+				errorOutput()
+		);
+		assertTrue(
+				elapsed.toMillis() >= 1_000 && elapsed.toMillis() < 5_000,
+				() -> "Expected about a second, was: " + elapsed
+		);
+	}
+
+	@Test
+	void timeoutCutsOffAnHttpServerThatDoesNotAnswer() throws Exception {
+		try (ServerSocket serverSocket = new ServerSocket(0)) {
+			String uri = "http://localhost:" + serverSocket.getLocalPort();
+
+			int exitCode = assertTimeoutPreemptively(
+					Duration.ofSeconds(5),
+					() -> WaitForPorts.run(
+							new String[] { "--timeout", "1", uri },
+							NO_CONFIG
+					)
+			);
+
+			assertEquals(1, exitCode);
+		}
+	}
+
+	@Test
+	void silentTcpServerIsReadyWithinAShortTimeout() throws Exception {
+		try (ServerSocket serverSocket = new ServerSocket(0)) {
+			String uri = "tcp://localhost:" + serverSocket.getLocalPort();
+
+			int exitCode = assertTimeoutPreemptively(
+					Duration.ofSeconds(5),
+					() -> WaitForPorts.run(
+							new String[] { "--timeout", "1", uri },
+							NO_CONFIG
+					)
+			);
+
+			assertEquals(0, exitCode);
+			assertEquals("", errorOutput());
+		}
+	}
+
+	@Test
+	void timeoutAppliesToTheConfigFileToo() throws Exception {
+		Path configFile = writeConfigFile("ftp://localhost");
+
+		assertEquals(
+				0,
+				WaitForPorts.run(new String[] { "--timeout", "1" }, configFile)
+		);
+		assertTrue(output().contains("Testing ftp://localhost"));
+	}
+
+	@Test
+	void invalidTimeoutPrintsTheUsage() throws Exception {
+		for (String[] args : List.of(
+				new String[] { "--timeout" },
+				new String[] { "--timeout", "tcp://localhost:1" },
+				new String[] { "--timeout", "0", "tcp://localhost:1" },
+				new String[] { "--timeout", "-1", "tcp://localhost:1" }
+		)) {
+			capturedErr.reset();
+
+			assertEquals(2, WaitForPorts.run(args, NO_CONFIG));
+			assertEquals(
+					"Usage: wait-for-ports [--timeout SECONDS] [ENDPOINT...]"
+							+ System.lineSeparator(),
+					errorOutput()
+			);
+		}
+		assertEquals("", output());
 	}
 
 	private Path writeConfigFile(String... lines) {
